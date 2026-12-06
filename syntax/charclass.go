@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -717,6 +718,27 @@ func (c *CharSet) addCategory(categoryName string, negate, caseInsensitive bool)
 	c.addCategories(Category{Cat: categoryName, Negate: negate})
 }
 
+var (
+	foldableRunesOnce sync.Once
+	foldableRunes     []rune
+)
+
+// foldableRuneTable returns a sorted slice of every rune that has a simple
+// case fold, i.e. every rune r for which unicode.SimpleFold(r) != r. The table
+// is built once on first use.
+func foldableRuneTable() []rune {
+	foldableRunesOnce.Do(func() {
+		// ~2.8k runes have a simple case fold; pre-size generously to avoid regrowth.
+		foldableRunes = make([]rune, 0, 3000)
+		for r := rune(0); r <= unicode.MaxRune; r++ {
+			if unicode.SimpleFold(r) != r {
+				foldableRunes = append(foldableRunes, r)
+			}
+		}
+	})
+	return foldableRunes
+}
+
 // Adds to the class any case-equivalence versions of characters already
 // in the class. Used for case-insensitivity.
 func (c *CharSet) addCaseEquivalences() {
@@ -724,14 +746,18 @@ func (c *CharSet) addCaseEquivalences() {
 	if c.anything {
 		return
 	}
+	foldable := foldableRuneTable()
 	rangeCount := len(c.ranges)
-	for i := 0; i < rangeCount; i++ {
+	for i := range rangeCount {
 		r := c.ranges[i]
 		// For a single range that's in the set, adds any additional ranges
 		// necessary to ensure that lowercase equivalents are also included.
-		for i := r.First; i <= r.Last; i++ {
-			equiv := tryFindCaseEquivalences(i)
-			for _, eq := range equiv {
+		// Only runes with a case fold can contribute equivalences, so jump
+		// straight to the foldable runes inside the range instead of walking
+		// every rune in it.
+		lo, _ := slices.BinarySearch(foldable, r.First)
+		for ; lo < len(foldable) && foldable[lo] <= r.Last; lo++ {
+			for _, eq := range tryFindCaseEquivalences(foldable[lo]) {
 				c.ranges = append(c.ranges, SingleRange{First: eq, Last: eq})
 			}
 		}
