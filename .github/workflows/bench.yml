@@ -1,0 +1,94 @@
+name: Performance
+on:
+  pull_request:
+  schedule:
+    - cron: '43 5 * * *'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base commit, remote branch or tag
+        default: origin/master
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: go.mod
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260908200009-22c9c6c9d4da
+      - name: Check the regression thresholds
+        run: python3 -m unittest discover -s scripts
+      - name: Compare interleaved samples
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ inputs.base }}
+        run: |
+          head=$GITHUB_SHA
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            head=$PR_HEAD
+            BASE=$(git merge-base "$PR_BASE" "$head")
+          elif [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            BASE=$(git rev-list -1 --before='24 hours ago' "$head")
+          fi
+          python3 scripts/bench.py "$BASE" "$head" --output "$RUNNER_TEMP/results"
+          cat "$RUNNER_TEMP/results/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance
+          retention-days: 90
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+
+  comment:
+    needs: compare
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: performance
+          path: results
+      - name: Update the performance comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          marker='<!-- regexp2-performance -->'
+          {
+            echo "$marker"
+            cat results/report.md
+            echo
+            echo "[Full benchstat tables and samples]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > comment.md
+          api="repos/$GITHUB_REPOSITORY/issues"
+          id=$(gh api --paginate "$api/$PR/comments" --jq \
+            '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- regexp2-performance -->"))) | .id')
+          if [[ -n "$id" ]]; then
+            gh api --silent --method PATCH "$api/comments/$id" -F body=@comment.md
+          else
+            gh api --silent --method POST "$api/$PR/comments" -F body=@comment.md
+          fi
