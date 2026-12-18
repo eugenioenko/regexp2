@@ -1,0 +1,209 @@
+name: Correctness
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v*']
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: correctness-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Go ${{ matrix.go }} / ${{ matrix.platform.runner }} / ${{ matrix.platform.arch }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        go: [minimum, stable]
+        platform:
+          - {runner: ubuntu-24.04, arch: amd64}
+          - {runner: ubuntu-24.04, arch: '386'}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+          - {runner: macos-15, arch: arm64}
+          - {runner: windows-2025, arch: amd64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
+          go-version-file: ${{ matrix.go == 'minimum' && 'go.mod' || '' }}
+          go-version-file-latest-patch: ${{ matrix.go == 'minimum' }}
+          cache: false
+      - name: Pure Go tests
+        env:
+          CGO_ENABLED: '0'
+          GOARCH: ${{ matrix.platform.arch }}
+        run: go test -count=1 -shuffle=on -timeout=10m ./...
+
+  analysis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: go.mod
+      - name: Module, formatting and vet
+        run: |
+          go mod tidy -diff
+          go mod verify
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+      - name: Staticcheck and vulnerable calls
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          staticcheck -checks='SA*' ./...
+          govulncheck ./...
+      - name: Compare exported API with the last release
+        run: |
+          go install golang.org/x/exp/cmd/apidiff@v0.0.0-20261217223541-e6460879a3b2
+          # Use the preceding release on tag builds, never the tag under test.
+          tag=$(git describe --tags --abbrev=0 --match 'v2.*' --exclude '*-*' --exclude "$GITHUB_REF_NAME" origin/master)
+          git worktree add --detach "$RUNNER_TEMP/release" "$tag"
+          module=$(go list -m)
+          (cd "$RUNNER_TEMP/release" && apidiff -m -w "$RUNNER_TEMP/release.api" "$module")
+          apidiff -m -incompatible "$RUNNER_TEMP/release.api" "$module" | tee "$RUNNER_TEMP/breaks"
+          test ! -s "$RUNNER_TEMP/breaks"
+      - name: Coverage
+        run: |
+          go test -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1 >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: coverage.out
+
+  race:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - run: go test -race -count=1 -timeout=20m ./...
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build/fuzz
+          key: fuzz-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ runner.os }}-
+      - name: Run each native fuzz target
+        env:
+          DURATION: ${{ github.event_name == 'schedule' && '10m' || '30s' }}
+        run: |
+          go list ./... > "$RUNNER_TEMP/packages"
+          while read -r pkg; do
+            go test -list '^Fuzz' "$pkg" > "$RUNNER_TEMP/targets"
+            while read -r target; do
+              [[ "$target" == Fuzz* ]] || continue
+              go test -run '^$' -fuzz "^$target$" -fuzztime="$DURATION" -timeout=15m "$pkg"
+            done < "$RUNNER_TEMP/targets"
+          done < "$RUNNER_TEMP/packages"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-reproducers
+          path: '**/testdata/fuzz/**'
+
+  textmate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: textmate-go
+    env:
+      CGO_ENABLED: '0'
+      TM_GRAMMARS_DIR: ${{ github.workspace }}/tm-grammars/packages/tm-grammars
+      VSCODE_TEXTMATE_DIR: ${{ github.workspace }}/vscode-textmate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: regexp2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: eugenioenko/textmate-go
+          ref: 2e0797d7b4724bc4d209bb028d7ce20a649740ed # v0.7.0
+          path: textmate-go
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/vscode-textmate
+          ref: fbe49961ab8077e587fdf5282019655ae69e5f9e
+          path: vscode-textmate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shikijs/textmate-grammars-themes
+          ref: 37edd1b26f18838050661d912334aba0ca7f4931
+          path: tm-grammars
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: regexp2/go.mod
+          go-version-file-latest-patch: true
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.15.0'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: textmate-go/conformance/package.json
+      - name: Use this checkout and test all embedded grammars
+        run: |
+          go mod edit -replace=github.com/eugenioenko/regexp2/v2=../regexp2
+          TEXTMATE_GO_REQUIRE_EMBEDDED_CORPUS=1 go test -count=1 ./...
+      - name: Compare tokenization with vscode-textmate and Oniguruma
+        run: |
+          pnpm --dir conformance install --frozen-lockfile
+          pnpm --dir conformance test:go
+          pnpm --dir conformance test:differential:ci
+
+  correctness:
+    if: always()
+    needs: [test, analysis, race, fuzz, textmate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all checks
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"

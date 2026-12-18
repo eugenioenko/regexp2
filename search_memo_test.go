@@ -98,7 +98,6 @@ func randomMemoPattern(rng *rand.Rand, depth int) string {
 func checkSearchMemoAgrees(t *testing.T, rng *rand.Rand, pattern string, texts []string) {
 	t.Helper()
 	re := MustCompile(pattern, Multiline, OptionMaintainCaptureOrder())
-	re.MatchTimeout = 100 * time.Millisecond
 	for _, text := range texts {
 		if !checkSearchMemoText(t, rng, re, pattern, text) {
 			return
@@ -123,6 +122,7 @@ func checkSearchMemoText(t *testing.T, rng *rand.Rand, re *Regexp, pattern, text
 		}
 		rng.Shuffle(len(calls), func(i, j int) { calls[i], calls[j] = calls[j], calls[i] })
 		for _, c := range calls {
+			re.MatchTimeout = 100 * time.Millisecond
 			want, err := re.FindRunesCaptureIndicesStartingAt(runes, c.start, nil)
 			if err != nil && strings.HasPrefix(err.Error(), "match timeout") {
 				return false
@@ -130,9 +130,13 @@ func checkSearchMemoText(t *testing.T, rng *rand.Rand, re *Regexp, pattern, text
 			if err != nil {
 				t.Fatal(err)
 			}
+			unbounded := want
 			if c.bound >= 0 && len(want) != 0 && want[0].RuneIndex >= c.bound {
 				want = nil
 			}
+			// Leave scheduling headroom on slower CI runners when the plain
+			// search finished just inside its deadline. A memo timeout still fails.
+			re.MatchTimeout = 2 * time.Second
 			got, err := re.FindRunesCaptureIndicesWithMemo(runes, c.start, c.bound, memo, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -143,7 +147,6 @@ func checkSearchMemoText(t *testing.T, rng *rand.Rand, re *Regexp, pattern, text
 			if memo == nil {
 				continue
 			}
-			unbounded, _ := re.FindRunesCaptureIndicesStartingAt(runes, c.start, nil)
 			hint := memo.NoMatchBefore()
 			if len(got) != 0 && hint != got[0].RuneIndex {
 				t.Fatalf("%s on %q from %d before %d: hint %d after match at %d", pattern, text, c.start, c.bound, hint, got[0].RuneIndex)

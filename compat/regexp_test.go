@@ -58,6 +58,7 @@ func TestRegexpMethodsReturnNilWhenNoMatch(t *testing.T) {
 	assertEqual(t, "FindStringSubmatch", re.FindStringSubmatch(input), std.FindStringSubmatch(input))
 	assertEqual(t, "FindStringSubmatchIndex", re.FindStringSubmatchIndex(input), std.FindStringSubmatchIndex(input))
 	assertEqual(t, "FindAllString", re.FindAllString(input, -1), std.FindAllString(input, -1))
+	//lint:ignore SA1010 Exercise the documented zero-count behavior.
 	assertEqual(t, "FindAllString n=0", re.FindAllString("xxx", 0), std.FindAllString("xxx", 0)) //nolint:staticcheck
 }
 
