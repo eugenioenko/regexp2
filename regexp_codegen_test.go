@@ -209,13 +209,13 @@ func TestRegisterEngine_CacheHitMaintainCaptureOrder(t *testing.T) {
 			return nil
 		},
 	}
-	RegisterEngine("(?<first>This) (is)", RuntimeEngineData{
+	RegisterEngine("(?<hit>This) (is)", RuntimeEngineData{
 		CapSize:       3,
 		FindFirstChar: engine.FindFirstChar,
 		Execute:       engine.Execute,
 	}, OptionMaintainCaptureOrder())
 
-	re := MustCompile("(?<first>This) (is)", OptionMaintainCaptureOrder())
+	re := MustCompile("(?<hit>This) (is)", OptionMaintainCaptureOrder())
 	val, err := re.MatchString("This is")
 
 	if !didFindFirst {
